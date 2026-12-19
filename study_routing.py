@@ -13,8 +13,8 @@ class SummaryPolicy:
     def includes_course(self, course_id):
         if not self.enabled:
             return True
-        return course_id in set(self.policy.get('lecture_course_ids', [])) | set(
-            self.policy.get('guidance_practical_course_ids', []))
+        return any(course_id in self.policy.get(key, []) for key in
+                   ('lecture_course_ids', 'guidance_practical_course_ids', 'theory_only_course_ids'))
 
     def lane(self, event):
         course = event['course_id']

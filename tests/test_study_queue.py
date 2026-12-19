@@ -31,6 +31,18 @@ class QueueTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.queue.scan()['added'], 1)
         self.assertEqual(self.queue.scan()['added'], 0)
+    def test_temporarily_deselected_course_can_resume_without_new_download(self):
+        self.queue.init()
+        self.save()
+        key = self.queue.scan()['pending'][0]['id']
+        self.queue.cfg.course_selection_mode = 'selected'
+        self.queue.cfg.selected_course_ids = ['another-course']
+        self.queue.scan()
+        self.assertEqual(self.queue.read()['jobs'][key]['status'], 'pending')
+        self.assertEqual(self.queue.review()['ready'], [])
+        self.queue.cfg.selected_course_ids = [self.course.id]
+        self.assertEqual(self.queue.scan()['added'], 0)
+        self.assertEqual([job['id'] for job in self.queue.review()['ready']], [key])
     def test_content_update_supersedes_unsent_source(self):
         self.queue.init()
         self.save()
@@ -101,6 +113,52 @@ class QueueTests(unittest.TestCase):
         bb.write_json(Path(item['receipt_path']), dict(batch_id=batch['batch_id'], status='completed', source_ids=['wrong']))
         with self.assertRaises(ValueError): self.queue.reconcile()
         self.assertEqual(self.queue.read()['batches'][batch['batch_id']]['status'], 'prepared')
+
+    def test_connector_aliases_need_live_untrashed_evidence_for_file_and_folder(self):
+        self.queue.init()
+        self.save()
+        ids = [x['id'] for x in self.queue.scan()['pending']]
+        batch_id = self.queue.batch('lecture', ids)['batch_id']
+        item = self.queue.read()['batches'][batch_id]
+        bb.write_json(Path(item['receipt_path']), dict(
+            batch_id=batch_id, status='completed', source_ids=ids, visual_qa_passed=True,
+            drive_outputs=[dict(file_id='pdf-id', folder_id='unit-folder', name='guide.pdf',
+                                url='https://drive.google.com/file/d/pdf-id/view')]))
+        pdf = dict(id='pdf-id', title='guide.pdf', mime_type='application/pdf',
+                   parent_ids=['unit-folder'], size='16')
+        folder = dict(id='unit-folder', title='Unit', mime_type='application/vnd.google-apps.folder')
+        proof = dict(batch_id=batch_id, source_ids=ids, checked_at=bb.now(),
+                     method='google_drive.get_file_metadata', outputs=[
+                         dict(file_id='pdf-id', file_metadata=pdf, folder_metadata=folder)])
+        path = self.queue.directory / 'drive-verifications' / (batch_id + '.json')
+
+        def rejected():
+            bb.write_json(path, proof)
+            with self.assertRaises(ValueError):
+                self.queue.reconcile()
+            self.assertEqual(self.queue.read()['batches'][batch_id]['status'], 'prepared')
+
+        rejected()
+        file_search = dict(method='google_drive.search', query="trashed = false and 'unit-folder' in parents",
+                           result=dict(results=[dict(id='pdf-id')]))
+        proof['untrashed_queries'] = [file_search]
+        rejected()
+        folder_search = dict(method='google_drive.search', query="name = 'Unit'",
+                             result=dict(results=[dict(id='unit-folder')]))
+        proof['untrashed_queries'].append(folder_search)
+        rejected()
+        folder_search['query'] = "trashed = false and 'other' in parents or name = 'Unit'"
+        rejected()
+        folder_search['query'] = "trashed = false and 'course-folder' in parents"
+        pdf['trashed'] = True
+        rejected()
+        del pdf['trashed']
+        pdf['parent_ids'] = ['wrong-folder']
+        rejected()
+        pdf['parent_ids'] = ['unit-folder']
+        bb.write_json(path, proof)
+        self.assertEqual(self.queue.reconcile()['verified_completed'], [batch_id])
+
     def test_corrupt_source_is_not_queued(self):
         self.queue.init()
         self.save()

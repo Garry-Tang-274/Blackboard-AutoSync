@@ -4,7 +4,9 @@
 
 ## 三个自然日，不是三个上课日
 
-`study_window.py` 可将交接限制在北京时间今天及未来两天。文件必须对应已核实课表中的课程和课次；取消、暂定或来源已变化的课次不进入待派发范围。提前下载的文件到上课窗口时仍会进入复核，不因当天下载数为零而漏掉。
+假设周五下载了下周二的课件。周六复核时，窗口只到周一；周日再复核，周二的课件就会出现，即使周日没有新下载。
+
+`study_window.py` 按北京时间取今天及未来两天。文件必须对应已核实课表中的课程和课次；取消、暂定或课表来源已变化的课次不进入待派发范围。每次复核读取一次课表，建批、准备发送时会重新核对。
 
 课表、来源映射和路由均保存在本机 `.state/study-handoff/`。未配置课表门时保持原有队列行为；启用 `study_window.require_timetable` 后必须提供真实来源，不猜测日期。
 
@@ -19,7 +21,9 @@ python study_queue.py review
 python study_queue.py status
 ```
 
-`review` 包括可交接来源、缺少映射的来源、每个课次的覆盖情况及排除的课型。`summary_policy` 可以分别选择 Lecture 与 Practical 的课程列表，也可以让某门课程始终按理论课处理。未启用该策略时沿用既有分类；下载课程选择不会因此改变。
+`review` 会列出可交接资料（`ready`）、尚未匹配课次的资料（`needs_mapping`）和每堂课已匹配的来源（`class_coverage`）。发现 `needs_source_review: true` 时，先核对课表和映射；没有匹配记录并不意味着老师还没发资料。
+
+`summary_policy` 可分别选择 Lecture 与 Practical 的课程列表。`theory_only_course_ids` 里的课程始终按理论课处理，不必再填进 Lecture 列表。整理规则不会改变下载范围。
 
 ### 配置可选课表门
 
@@ -47,13 +51,26 @@ python study_queue.py status
 
 `sent` 只表示交接已送达。`completed` 需要匹配批次与来源的成果回执、PDF 校对记录，以及协调方独立取得的 Drive 文件和父目录读回证据。Drive 元数据能核对归档存在与位置，不能证明远端文件内容与本地逐字节相同。
 
-被用户暂停、跳过或已发送的条目保留原状态，不因每日复核而重新派发。课表来源更新后重新核对受影响映射，不重建整条队列。
+运行 `python study_queue.py reconcile` 时，程序会核对本地 `.state/study-handoff/drive-verifications/<批次 ID>.json` 中的读回记录，检查文件类型、大小、父目录和回收站状态。它不会自行连接 Drive。
+
+- 原始字段 `mimeType`、`parents`、`name` 和连接器字段 `mime_type`、`parent_ids`、`title` 均可读取。
+- 若元数据省略 `trashed`，需在 `untrashed_queries` 中保留实际的 `google_drive.search` 查询和结果。查询必须以 `trashed = false and …` 开头，不能用 `or` 放宽条件。文件和父目录各自的 ID 都要有对应证据；明确标为已删除的对象不能靠搜索结果通过。
+
+暂时取消勾选某门课只会让其待整理资料退出当前可选范围，重新勾选后可继续复核。已暂停、跳过或发送的条目不会自动重新派发。
 
 ## 可选每日入口
 
-`daily_sync.py --dry-run` 仅查看当天是否到期。`install-daily-catchup.ps1` 是可选的每日 20:00（本机计划任务时间）和登录补跑入口，队列窗口使用北京时间。它会改变 Windows 计划任务，只有需要这套时间安排时才运行；普通间隔同步仍由原设置界面管理。
+只想查看今天是否需要运行，可在项目目录执行下列命令。它不会启动浏览器、写状态或安装计划任务。
 
-`daily_sync.py` 在当天无需重新下载时仍复核已进入课次窗口的材料。需要密码、MFA 或验证码时在学校页面人工完成；程序不会读取或代填凭据。
+```powershell
+.\.venv\Scripts\python.exe daily_sync.py --dry-run
+```
+
+如需改为每天一次，运行 `.\install-daily-catchup.ps1`。它在本机时间 20:00 和用户登录时触发，按北京时间判断是否补跑。安装成功后会停用同一目录的间隔任务；加 `-VerifyOnly` 时只检查已安装任务。切回间隔同步时，先运行 `.\schedule.ps1 -Action remove`，再在设置里启用自动同步并保存。
+
+每天的结果保存在 `.state/study-handoff/daily-sync.json`。查看 `status` 和 `complete` 判断是否完成；`handled_date` 用于避免同日重复运行，部分同步、暂停或需要登录也会记为当天已处理。零页失败和中断不计入已处理，可在下一次触发时重试。需要重新登录时，直接运行 `START.cmd`。
+
+未执行过 `study_queue.py init` 时，每日入口只下载。已建队列时，读到课程页面才扫描新增资料；即使本次没有新下载或尚未到下载时间，也会复核队列里已有的资料。
 
 ## 公开分发范围
 

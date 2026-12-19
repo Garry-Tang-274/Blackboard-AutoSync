@@ -72,6 +72,16 @@ class SummaryRoutingTests(unittest.TestCase):
         self.assertEqual(self.queue.read()['jobs']['b']['status'], 'pending')
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
 
+    def test_theory_override_does_not_require_a_second_allowlist_entry(self):
+        self.policy['theory_only_course_ids'] = ['course-a']
+        bb.write_json(self.queue.directory / 'routing.json', dict(summary_policy=self.policy,
+                      study_window=dict(require_timetable=True)))
+        live = self.sources([('a', 'course-a', 'Practical')])
+        with patch.object(self.queue, 'current', return_value=live):
+            review = self.queue.review()
+            self.assertEqual(review['ready'][0]['allowed_lanes'], ['lecture'])
+            self.assertEqual(self.queue.batch('lecture', ['a'])['lane'], 'lecture')
+
     def test_dst_wrong_lane_is_rejected_at_batch_and_sending(self):
         live = self.sources([('a', 'dst', 'Practical')])
         with patch.object(self.queue, 'current', return_value=live):

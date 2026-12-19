@@ -53,14 +53,28 @@ class HandoffReviewTests(unittest.TestCase):
         self.assertEqual(len(review['needs_mapping']), 1)
         self.assertTrue(review['class_coverage'][0]['needs_source_review'])
 
-    def test_sent_source_is_covered_without_resending(self):
+    def test_review_preserves_held_and_already_dispatched_sources(self):
         self.map()
         state = self.queue.read()
-        state['jobs'][self.key].update(status='sent', batch_id='existing')
-        bb.write_json(self.queue.path, state)
-        review = self.queue.review(date(2026, 10, 27))
-        self.assertEqual(review['ready'], [])
-        self.assertEqual(review['class_coverage'][0]['sources'][0]['status'], 'sent')
+        for status in ('paused', 'skipped', 'prepared', 'sending', 'sent', 'completed'):
+            with self.subTest(status=status):
+                state['jobs'][self.key].update(status=status, batch_id='existing')
+                bb.write_json(self.queue.path, state)
+                self.assertEqual(self.queue.scan()['pending'], [])
+                review = self.queue.review(date(2026, 10, 27))
+                self.assertEqual(review['ready'], [])
+                self.assertEqual(review['class_coverage'][0]['sources'][0]['status'], status)
+                self.assertEqual(self.queue.read()['jobs'][self.key]['status'], status)
+
+    def test_later_dispatch_rechecks_timetable_after_review(self):
+        self.map()
+        with patch('study_window.today', return_value=date(2026, 10, 27)):
+            self.assertTrue(self.queue.review(date(2026, 10, 27))['ready'])
+            batch = self.queue.batch('lecture', [self.key])
+            Path(self.event['source']['path']).write_bytes(b'replaced timetable')
+            with self.assertRaises(ValueError):
+                self.queue.mark(batch['batch_id'], 'sending')
+        self.assertEqual(self.queue.read()['jobs'][self.key]['status'], 'prepared')
 
     def test_cancelled_class_and_changed_source_are_not_ready(self):
         self.map()

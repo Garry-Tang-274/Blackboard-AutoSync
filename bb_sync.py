@@ -1032,6 +1032,8 @@ class SyncEngine:
             except Exception as exc:
                 self.warn("page_failed", url, str(exc) if isinstance(exc, PartialRun) else error_label(exc), course.id)
         item["status"] = "partial" if len(self.report["issues"]) > baseline else "synced"
+        if not item["pages"]:
+            item["status"] = "failed"
         self.checkpoint(force=True)
 
     def run(self):
@@ -1058,6 +1060,8 @@ class SyncEngine:
                 self.report["current_step"] = f"同步课程 {index}/{len(selected)}"
                 print(f"同步课程 [{index}/{len(selected)}]：" + course.name, flush=True)
                 self.crawl(course)
+            if not self.report["counts"]["pages"]:
+                raise PartialRun("未能读取任何课程页面；请检查网络和课程访问权限后重新同步。")
             self.report["status"] = "partial" if self.report["issues"] else "synced"
             self.report["complete"] = not self.report["issues"]
         except SyncInterrupted as exc:
@@ -1292,6 +1296,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Blackboard 课程资料增量同步")
     parser.add_argument("command", choices=["login", "sync", "discover", "status", "doctor"])
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
+    # The daily controller must not attribute a concurrent manual sync's report to itself.
+    parser.add_argument("--run-id", type=uuid.UUID, help=argparse.SUPPRESS)
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--sync-after-login", action="store_true")
     args = parser.parse_args(argv)
@@ -1322,7 +1328,10 @@ def main(argv=None) -> int:
                     result = discover_and_cache(context, cfg, ROOT)
                     print(json.dumps(result, ensure_ascii=False, indent=2))
                     return 0 if result["complete"] else 2
-                report = SyncEngine(context, cfg, ROOT).run()
+                engine = SyncEngine(context, cfg, ROOT)
+                if args.run_id:
+                    engine.report["run_id"] = args.run_id.hex
+                report = engine.run()
                 print_sync_result(report, ROOT)
                 return exit_code(report["status"])
             finally:

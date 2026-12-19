@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
+import shutil
+import sys
 import tempfile
 import threading
 import unittest
@@ -317,6 +319,19 @@ class IntegrationTests(unittest.TestCase):
     def run_sync(self):
         return bb.SyncEngine(self.context, self.cfg, self.root).run()
 
+    @unittest.skipUnless(sys.platform == 'win32', 'The command-line runner saves a DPAPI session.')
+    def test_daily_child_report_round_trip_against_local_server(self):
+        from daily_sync import sync_once
+        shutil.copyfile(bb.__file__, self.root / 'bb_sync.py')
+        self.cfg.include_courses = ['BG2']
+        bb.write_json(self.root / 'config.json', vars(self.cfg))
+        log = self.root / 'daily.log'
+        report = sync_once(self.root, log)
+        self.assertEqual(report['status'], 'synced', log.read_text(encoding='utf-8'))
+        self.assertEqual(report['counts']['pages'], 1)
+        self.assertEqual(report['counts']['downloaded'], 0)
+        self.assertEqual(report['site'], self.base)
+
     def test_nested_course_discovery_pagination_idempotence_and_versions(self):
         first = self.run_sync()
         self.assertEqual(first["status"], "synced", first["issues"])
@@ -402,7 +417,18 @@ class IntegrationTests(unittest.TestCase):
         report = self.run_sync()
         self.assertEqual(report["status"], "synced")
         self.assertEqual(len(report["courses"]), 1)
+        self.assertGreater(report["counts"]["pages"], 0)
         self.assertEqual(report["counts"]["downloaded"], 0)
+
+    def test_every_selected_page_inaccessible_is_a_failure(self):
+        self.state.mode = "course_forbidden"
+        self.cfg.include_courses = ["BG2"]
+        report = self.run_sync()
+        self.assertEqual(report["counts"]["pages"], 0)
+        self.assertEqual(report["courses"][0]["status"], "failed")
+        self.assertEqual(report["status"], "failed")
+        self.assertFalse(report["complete"])
+        self.assertTrue(any("403" in issue["message"] for issue in report["issues"]))
 
     def test_zero_selected_courses_is_failed(self):
         self.cfg.include_courses = ["Nonexistent Course"]
@@ -414,6 +440,7 @@ class IntegrationTests(unittest.TestCase):
         self.state.mode = "course_forbidden"
         report = self.run_sync()
         self.assertEqual(report["status"], "partial")
+        self.assertEqual({c['status'] for c in report['courses']}, {'synced', 'failed'})
         self.assertEqual(report["counts"]["downloaded"], 2)
         self.assertTrue(any("403" in item["message"] for item in report["issues"]))
         self.assertNotEqual(report["status"], "auth_required")

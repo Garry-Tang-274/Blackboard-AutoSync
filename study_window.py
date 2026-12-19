@@ -44,9 +44,11 @@ class StudyWindow:
             result.append(event)
         return result
 
-    def events(self, job, on=None):
+    def events(self, job, on=None, *, sessions=None):
         selected = set(self.maps.get(job['id'], {}).get('event_ids', []))
-        return [event for event in self.sessions(on)
+        if sessions is None:
+            sessions = self.sessions(on)
+        return [event for event in sessions
                 if event['id'] in selected and event['course_id'] == job['course_id']]
 
     def require(self, jobs, on=None):

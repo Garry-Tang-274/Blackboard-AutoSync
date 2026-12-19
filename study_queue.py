@@ -3,11 +3,34 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import uuid
 import bb_sync as bb
 from study_window import StudyWindow, today
 from study_routing import SummaryPolicy
 from datetime import timedelta
+
+
+def drive_metadata_field(metadata, raw_name, connector_name):
+    """Read native Drive fields or the aliases returned by the connector."""
+    return metadata.get(raw_name, metadata.get(connector_name))
+
+
+def drive_untrashed(metadata, queries):
+    """An omitted trash flag needs a matching result from a filtered search."""
+    if 'trashed' in metadata:
+        return metadata['trashed'] is False
+    for query in queries:
+        text = query.get('query', '')
+        if (query.get('method') != 'google_drive.search'
+                or not re.match(r'^\s*trashed\s*=\s*false\s+and\s+\S', text, re.I)
+                or re.search(r'\bor\b', text, re.I)):
+            continue
+        for item in query.get('result', {}).get('results', []):
+            if item.get('id') == metadata['id'] and item.get('trashed', False) is False:
+                return True
+    return False
+
 
 class StudyQueue:
     def __init__(self, root: Path):
@@ -67,6 +90,10 @@ class StudyQueue:
                 state['jobs'][key]['paths'] = item['paths']
         for key, job in state['jobs'].items():
             if job['status'] == 'pending' and key not in current:
+                # A temporary change in course selection is not a file replacement.
+                course = bb.Course(job['course_id'], job.get('course_name', ''), '')
+                if not bb.course_selected(self.cfg, course):
+                    continue
                 job.update(status='superseded', reason='来源已经更新、移除或校验失败，不派发过期内容')
         state['known'] = sorted(known)
         state['last_scan_at'] = bb.now()
@@ -130,7 +157,8 @@ class StudyQueue:
                 unavailable.append(key)
                 continue
             item = dict(job, paths=live[key]['paths'])
-            matches = window.events(item, on)
+            # One verified snapshot per review. A later review or send checks again.
+            matches = window.events(item, sessions=all_sessions)
             if policy.enabled:
                 allowed = [event for event in matches if policy.lane(event)]
                 if not policy.includes_course(job['course_id']) or (matches and not allowed):
@@ -239,16 +267,19 @@ class StudyQueue:
             entries = proof.get('outputs', [])
             if len(entries) != len(cloud) or {x.get('file_id') for x in entries} != set(ids):
                 raise ValueError('Drive 归档读回证据未覆盖全部 PDF')
+            queries = proof.get('untrashed_queries', [])
             for output in cloud:
                 entry = next(x for x in entries if x['file_id'] == output['file_id'])
                 meta, folder = entry.get('file_metadata', {}), entry.get('folder_metadata', {})
-                if (meta.get('id') != output['file_id'] or meta.get('mimeType') != 'application/pdf'
-                        or meta.get('trashed') is not False or int(meta.get('size', 0)) <= 0
-                        or output['folder_id'] not in meta.get('parents', [])
+                parents = drive_metadata_field(meta, 'parents', 'parent_ids')
+                if (meta.get('id') != output['file_id']
+                        or drive_metadata_field(meta, 'mimeType', 'mime_type') != 'application/pdf'
+                        or not drive_untrashed(meta, queries) or int(meta.get('size', 0)) <= 0
+                        or not isinstance(parents, list) or output['folder_id'] not in parents
                         or folder.get('id') != output['folder_id']
-                        or folder.get('mimeType') != 'application/vnd.google-apps.folder'
-                        or folder.get('trashed') is not False
-                        or (output.get('name') and meta.get('name') != output['name'])):
+                        or drive_metadata_field(folder, 'mimeType', 'mime_type') != 'application/vnd.google-apps.folder'
+                        or not drive_untrashed(folder, queries)
+                        or (output.get('name') and drive_metadata_field(meta, 'name', 'title') != output['name'])):
                     raise ValueError('Drive PDF 或归档目录读回校验失败')
             batch.update(status='completed', completed_at=bb.now(), outputs=result.get('outputs', []),
                          drive_outputs=cloud, drive_verification_path=str(proof_path))
