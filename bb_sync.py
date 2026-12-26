@@ -398,14 +398,20 @@ def auto_sso_login(page, cfg: Config) -> bool:
         candidates[0].click(timeout=cfg.timeout_seconds * 1000)
         deadline = time.monotonic() + cfg.timeout_seconds
         while time.monotonic() < deadline:
-            if page.locator(challenge).count():
-                return False
-            if cfg.same_origin(page.url) and not AUTH_PATH.search(urlsplit(page.url).path):
-                record = page.evaluate(SNAPSHOT_JS)
-                has_course = any(is_course_entry(urljoin(page.url, x['url'] or '')) for x in record['links'])
-                if not record['password'] and (record['logged'] or has_course):
-                    print('学校会话自动登录成功，无需手动点击。', flush=True)
-                    return True
+            try:
+                if page.locator(challenge).count():
+                    return False
+                if cfg.same_origin(page.url) and not AUTH_PATH.search(urlsplit(page.url).path):
+                    record = page.evaluate(SNAPSHOT_JS)
+                    has_course = any(is_course_entry(urljoin(page.url, x['url'] or '')) for x in record['links'])
+                    if not record['password'] and (record['logged'] or has_course):
+                        print('学校会话自动登录成功，无需手动点击。', flush=True)
+                        return True
+            except Exception as exc:
+                # During a redirect the document can vanish between the URL
+                # check and the snapshot. Poll its replacement, never click again.
+                if 'Execution context was destroyed' not in str(exc):
+                    raise
             page.wait_for_timeout(250)
     except Exception as exc:
         check_browser_error(exc)

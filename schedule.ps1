@@ -30,11 +30,23 @@ if ($Action -eq 'apply') {
     if ($null -ne $config.schedule_every_hours) { $EveryHours = [int]$config.schedule_every_hours }
     if ($EveryHours -lt 1 -or $EveryHours -gt 24) { throw 'Schedule interval must be 1-24 hours.' }
     if ($existing) {
-        $periodic = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours $EveryHours)
-        $onLogin = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
-        Set-ScheduledTask -TaskPath '\' -TaskName $taskName -Trigger @($periodic,$onLogin) | Out-Null
-        Enable-ScheduledTask -TaskPath '\' -TaskName $taskName | Out-Null
-        Write-Host ('Schedule updated: every ' + $EveryHours + ' hours.')
+        # SYNC.cmd also applies the current preferences. Do not reset a matching
+        # trigger to five minutes from now after every manual download.
+        $periodic = @($existing.Triggers | Where-Object { $_.Repetition.Interval })
+        $logon = @($existing.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })
+        $interval = New-TimeSpan -Hours $EveryHours
+        $unchanged = ($existing.Triggers.Count -eq 2 -and $periodic.Count -eq 1 -and $logon.Count -eq 1 -and
+            $periodic[0].CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' -and
+            $periodic[0].Enabled -and $logon[0].Enabled -and
+            -not $periodic[0].Repetition.Duration -and -not $periodic[0].EndBoundary -and
+            [System.Xml.XmlConvert]::ToTimeSpan($periodic[0].Repetition.Interval) -eq $interval)
+        if (-not $unchanged) {
+            $timer = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval $interval
+            $onLogin = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+            Set-ScheduledTask -TaskPath '\' -TaskName $taskName -Trigger @($timer,$onLogin) | Out-Null
+        }
+        if ($existing.State -eq 'Disabled') { Enable-ScheduledTask -TaskPath '\' -TaskName $taskName | Out-Null }
+        Write-Host ('Schedule active: every ' + $EveryHours + ' hours.')
         exit 0
     }
 }

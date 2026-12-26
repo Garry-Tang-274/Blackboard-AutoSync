@@ -35,20 +35,27 @@ function Get-ScheduledTask($TaskName, $TaskPath) {
     return $tasks[$TaskName]
 }
 function Get-ScheduledTaskInfo { return @{} }
-function New-ScheduledTaskTrigger { return @{} }
+function New-ScheduledTaskTrigger([switch]$AtLogOn, [switch]$Daily, [switch]$Once, $At, $User, $RepetitionInterval) {
+    if ($Daily) { return @{CimClass=@{CimClassName='MSFT_TaskDailyTrigger'}} }
+    if ($AtLogOn) {
+        return @{Enabled=$true; CimClass=@{CimClassName='MSFT_TaskLogonTrigger'}}
+    }
+    return @{Enabled=$true; CimClass=@{CimClassName='MSFT_TaskTimeTrigger'}
+             Repetition=@{Interval=[System.Xml.XmlConvert]::ToString([TimeSpan]$RepetitionInterval)}}
+}
 function New-ScheduledTaskSettingsSet { return @{} }
 function New-ScheduledTaskPrincipal { return @{} }
 function New-ScheduledTaskAction($WorkingDirectory, $Argument) {
     return @{WorkingDirectory=$WorkingDirectory; Arguments=$Argument}
 }
-function Register-ScheduledTask($TaskName, $Action, [switch]$Force) {
+function Register-ScheduledTask($TaskName, $Action, $Trigger, [switch]$Force) {
     if ($tasks[$TaskName] -and -not $Force) { throw 'Unexpected overwrite' }
-    $tasks[$TaskName] = @{TaskName=$TaskName; Actions=@($Action)}
+    $tasks[$TaskName] = @{TaskName=$TaskName; Actions=@($Action); Triggers=$Trigger; State='Ready'}
     $changes.Add("register $TaskName")
 }
-function Set-ScheduledTask($TaskName) { $changes.Add("set $TaskName") }
-function Enable-ScheduledTask($TaskName) { $changes.Add("enable $TaskName") }
-function Disable-ScheduledTask($TaskName) { $changes.Add("disable $TaskName") }
+function Set-ScheduledTask($TaskName, $Trigger) { $tasks[$TaskName].Triggers=$Trigger; $changes.Add("set $TaskName") }
+function Enable-ScheduledTask($TaskName) { $tasks[$TaskName].State='Ready'; $changes.Add("enable $TaskName") }
+function Disable-ScheduledTask($TaskName) { $tasks[$TaskName].State='Disabled'; $changes.Add("disable $TaskName") }
 function Unregister-ScheduledTask($TaskName) { $changes.Add("remove $TaskName"); $tasks.Remove($TaskName) }
 function Expect($Expected) {
     if (($changes -join ';') -ne $Expected) { throw "Expected [$Expected], got [$changes]" }
@@ -77,6 +84,22 @@ Expect ''
 '{"status":"partial","courses":[{}],"counts":{"pages":1}}' | Set-Content reports\latest.json
 & .\schedule.ps1 -Action apply
 Expect "register $interval"
+& .\schedule.ps1 -Action apply
+Expect ''
+& .\schedule.ps1 -Action disable
+& .\schedule.ps1 -Action apply
+Expect "disable $interval;enable $interval"
+'{"schedule_enabled":true,"schedule_every_hours":1}' | Set-Content config.json
+& .\schedule.ps1 -Action apply
+& .\schedule.ps1 -Action apply
+Expect "set $interval"
+if ($tasks[$interval].Triggers[0].Repetition.Interval -ne 'PT1H') { throw 'Wrong interval' }
+$tasks[$interval].Triggers[0].EndBoundary='2001-01-01T00:00:00'
+& .\schedule.ps1 -Action apply
+Expect "set $interval"
+$tasks[$interval].Triggers[1].Enabled=$false
+& .\schedule.ps1 -Action apply
+Expect "set $interval"
 & .\install-daily-catchup.ps1
 Expect "register $dailyName;disable $interval"
 $statePath = '.state\study-handoff\daily-sync.json'

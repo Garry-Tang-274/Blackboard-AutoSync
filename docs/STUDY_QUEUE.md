@@ -56,7 +56,21 @@ python study_queue.py status
 - 原始字段 `mimeType`、`parents`、`name` 和连接器字段 `mime_type`、`parent_ids`、`title` 均可读取。
 - 若元数据省略 `trashed`，需在 `untrashed_queries` 中保留实际的 `google_drive.search` 查询和结果。查询必须以 `trashed = false and …` 开头，不能用 `or` 放宽条件。文件和父目录各自的 ID 都要有对应证据；明确标为已删除的对象不能靠搜索结果通过。
 
-暂时取消勾选某门课只会让其待整理资料退出当前可选范围，重新勾选后可继续复核。已暂停、跳过或发送的条目不会自动重新派发。
+暂时取消勾选某门课只会让其待整理资料退出当前可选范围，重新勾选后可继续复核。已暂停、跳过或发送的条目不会自动重新派发。对账时，旧回执也不会把已暂停、阻塞或跳过的批次改成已完成。
+
+## 定时同步与队列
+
+没有运行过 `study_queue.py init`，间隔任务和每日任务都只下载。已有队列时，两种任务都会在同步成功或部分成功后扫描新资料。即使本次无需下载，仍会复核队列里已有的资料。定时任务不会自行派发批次。
+
+下载结束时若队列正忙，程序会先保存下载结果，标记 `queue_scan_pending`。下一次触发时补扫；如果仍在同一小时（每日任务为同一天），不会为补扫再下载一次。
+
+间隔任务按北京时间的开始小时去重，记录在 `.state/scheduled-sync.json` 的 `handled_hour`。成功、部分同步、暂停或需要登录都算本小时已处理；失败和中断允许下一次触发重试。运行以下命令可查看此刻触发是否会下载：
+
+```powershell
+.\.venv\Scripts\python.exe daily_sync.py --interval --dry-run
+```
+
+此命令只读本机记录，`due` 为真表示本小时还没处理。要确认 Windows 任务是否启用、下次何时运行，用 `.\schedule.ps1 -Action status`。
 
 ## 可选每日入口
 
@@ -69,8 +83,6 @@ python study_queue.py status
 如需改为每天一次，运行 `.\install-daily-catchup.ps1`。它在本机时间 20:00 和用户登录时触发，按北京时间判断是否补跑。安装成功后会停用同一目录的间隔任务；加 `-VerifyOnly` 时只检查已安装任务。切回间隔同步时，先运行 `.\schedule.ps1 -Action remove`，再在设置里启用自动同步并保存。
 
 每天的结果保存在 `.state/study-handoff/daily-sync.json`。查看 `status` 和 `complete` 判断是否完成；`handled_date` 用于避免同日重复运行，部分同步、暂停或需要登录也会记为当天已处理。零页失败和中断不计入已处理，可在下一次触发时重试。需要重新登录时，直接运行 `START.cmd`。
-
-未执行过 `study_queue.py init` 时，每日入口只下载。已建队列时，读到课程页面才扫描新增资料；即使本次没有新下载或尚未到下载时间，也会复核队列里已有的资料。
 
 ## 公开分发范围
 

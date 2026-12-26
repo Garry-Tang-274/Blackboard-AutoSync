@@ -228,8 +228,11 @@ class StudyQueue:
         verified = []
         awaiting_drive = []
         for key, batch in state['batches'].items():
+            # A receipt left on disk cannot lift a hold or undo a skip.
+            if batch['status'] in {'completed', 'paused', 'paused_by_user', 'blocked', 'skipped'}:
+                continue
             receipt = Path(batch['receipt_path'])
-            if batch['status'] == 'completed' or not receipt.exists():
+            if not receipt.exists():
                 continue
             result = json.loads(receipt.read_text(encoding='utf-8'))
             if result.get('status') != 'completed':

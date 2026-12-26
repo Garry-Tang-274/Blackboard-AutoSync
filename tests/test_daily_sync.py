@@ -61,6 +61,57 @@ class DailySyncTests(unittest.TestCase):
         self.assertFalse(daily.run(self.root)['due'])
         self.child.assert_called_once()
 
+    def test_interval_dry_run_writes_nothing(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(daily.main(['--interval', '--dry-run']), 0)
+        self.assertTrue(json.loads(output.getvalue())['due'])
+        self.child.assert_not_called()
+        self.assertFalse((self.root / '.state').exists())
+
+    def test_login_and_interval_share_one_hour_without_changing_daily_state(self):
+        bb.write_json(self.state, dict(handled_date='2026-10-26'))
+        daily_before = self.state.read_bytes()
+        hourly = self.root / '.state/scheduled-sync.json'
+        self.results = [dict(status='partial'), {}]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(daily.main(['--interval']), 2)
+        first = json.loads(hourly.read_text(encoding='utf-8'))
+        self.assertFalse(first['complete'])
+        self.assertEqual(first['counts']['pages'], 1)
+        self.assertFalse(first['queue_initialized'])
+        self.clock.now.return_value = datetime(2026, 10, 27, 21, 59, tzinfo=daily.CHINA)
+        self.assertFalse(daily.run(self.root, interval=True)['due'])
+        self.assertEqual(json.loads(hourly.read_text(encoding='utf-8')), first)
+        self.child.assert_called_once()
+        self.clock.now.return_value = datetime(2026, 10, 27, 22, tzinfo=daily.CHINA)
+        later = daily.run(self.root, interval=True)
+        self.assertTrue(later['complete'])
+        self.assertNotEqual(first['run_id'], later['run_id'])
+        self.assertEqual(self.child.call_count, 2)
+        self.assertEqual(self.state.read_bytes(), daily_before)
+        self.assertFalse((self.state.parent / 'state.json').exists())
+
+    def test_interval_retries_only_at_next_trigger_after_failure(self):
+        self.results = [dict(status='failed', counts=dict(pages=0),
+                             issues=[dict(message='ERR_CONNECTION_CLOSED')]),
+                        dict(status='interrupted'), None, dict(status='auth_required')]
+        for status in ('failed', 'interrupted', 'failed', 'auth_required'):
+            result = daily.run(self.root, interval=True)
+            self.assertEqual(result['status'], status)
+            self.assertFalse(result['complete'])
+        self.assertFalse(daily.run(self.root, interval=True)['due'])
+        self.assertEqual(self.child.call_count, 4)
+        self.assertTrue(all('--headed' not in c.args[0] for c in self.child.call_args_list))
+
+    def test_interval_uses_start_hour_but_reviews_class_date_after_midnight(self):
+        self.results = [{}]
+        self.clock.now.side_effect = [datetime(2026, 10, 27, 23, 59, tzinfo=daily.CHINA),
+                                      datetime(2026, 10, 28, 0, 2, tzinfo=daily.CHINA)]
+        StudyQueue(self.root).init()
+        result = daily.run(self.root, interval=True)
+        self.assertEqual(result['handled_hour'], '2026-10-27T23:00:00+08:00')
+        self.assertEqual(Path(result['handoff_review_path']).name, 'review-2026-10-28.json')
+
     def test_not_due_still_reviews_an_initialized_queue(self):
         queue = StudyQueue(self.root)
         queue.init()
@@ -135,3 +186,29 @@ class DailySyncTests(unittest.TestCase):
                 daily.run(self.root)
         self.assertTrue(self.saved()['complete'])
         self.assertEqual(self.saved()['handled_date'], '2026-10-27')
+
+    def test_busy_queue_retries_scan_without_another_download(self):
+        queue = StudyQueue(self.root)
+        queue.init()
+        archive = bb.Archive(self.root, queue.cfg)
+        try:
+            archive.save_file(bb.Course('demo', 'Course', 'https://example.org/'), ('Unit',),
+                              bb.Link('https://example.org/file.pdf'), 'file.pdf', b'%PDF-test', {})
+        finally:
+            archive.close()
+        self.results = [{}]
+        with patch.object(daily, 'review_queue', side_effect=RuntimeError('busy')):
+            with self.assertRaises(RuntimeError):
+                daily.run(self.root, interval=True)
+        hourly = self.root / '.state/scheduled-sync.json'
+        before = json.loads(hourly.read_text(encoding='utf-8'))
+        self.assertTrue(before['queue_scan_pending'])
+        retry = daily.run(self.root, interval=True)
+        self.assertFalse(retry['due'])
+        self.assertEqual(retry['added'], 1)
+        self.assertEqual(retry['ready_handoff_count'], 1)
+        self.child.assert_called_once()
+        after = json.loads(hourly.read_text(encoding='utf-8'))
+        self.assertNotIn('queue_scan_pending', after)
+        self.assertEqual(after['run_id'], before['run_id'])
+        self.assertEqual(after['status'], 'synced')

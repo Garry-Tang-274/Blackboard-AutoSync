@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
@@ -18,6 +18,21 @@ import bb_sync as bb
 
 
 class UnitTests(unittest.TestCase):
+    def test_sso_redirect_replaces_document_but_entry_is_only_clicked_once(self):
+        cfg = bb.Config('https://example.org')
+        for challenge_after_redirect in (False, True):
+            with self.subTest(challenge=challenge_after_redirect):
+                page, challenge, entry = Mock(), Mock(), Mock()
+                page.url = cfg.base_url
+                entry.get_attribute.return_value = bb.SSO_ENTRY_PATH
+                page.locator.side_effect = lambda sel: Mock(all=lambda: [entry]) if sel == 'a[href]' else challenge
+                challenge.count.side_effect = [0, 0, int(challenge_after_redirect)]
+                page.evaluate.side_effect = [Exception('Execution context was destroyed, most likely because of a navigation'),
+                                             dict(links=[], logged=True, password=False)]
+                self.assertEqual(bb.auto_sso_login(page, cfg), not challenge_after_redirect)
+                entry.click.assert_called_once()
+                page.wait_for_timeout.assert_called_once()
+
     def test_registered_nested_course_folder_is_recreated(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -318,6 +333,41 @@ class IntegrationTests(unittest.TestCase):
 
     def run_sync(self):
         return bb.SyncEngine(self.context, self.cfg, self.root).run()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'The command-line runner saves a DPAPI session.')
+    def test_interval_logon_no_second_request_then_download_new_version(self):
+        from datetime import datetime, timedelta
+        import daily_sync
+        from study_queue import StudyQueue
+
+        shutil.copyfile(bb.__file__, self.root / 'bb_sync.py')
+        self.state.mode = 'auto_sso'
+        self.cfg.schedule_every_hours = 1
+        bb.write_json(self.root / 'config.json', vars(self.cfg))
+        queue = StudyQueue(self.root)
+        queue.init()
+        start = datetime(2026, 12, 26, 8, 5, tzinfo=daily_sync.CHINA)
+        with patch.object(daily_sync, 'datetime') as clock:
+            clock.now.return_value = start
+            first = daily_sync.run(self.root, interval=True)
+            self.assertEqual(first['status'], 'synced', first)
+            self.assertEqual((first['counts']['downloaded'], first['added']), (2, 2))
+            requests = len(self.state.requests)
+            self.state.version = 2
+            clock.now.return_value = start + timedelta(minutes=54)
+            same = daily_sync.run(self.root, interval=True)
+            self.assertFalse(same['due'])
+            self.assertTrue(same['queue_initialized'])
+            self.assertEqual(len(self.state.requests), requests)
+            clock.now.return_value = start + timedelta(minutes=55)
+            second = daily_sync.run(self.root, interval=True)
+        self.assertEqual(second['status'], 'synced', second)
+        self.assertNotEqual(first['run_id'], second['run_id'])
+        self.assertEqual((second['counts']['updated'], second['counts']['unchanged']), (1, 1))
+        self.assertEqual((second['added'], second['pending_count']), (1, 2))
+        self.assertEqual(len(list((self.root / 'downloads').rglob('_history/*.pdf'))), 1)
+        self.assertEqual(queue.read()['batches'], {})
+        self.assertFalse(any(x.startswith('POST') for x in self.state.requests))
 
     @unittest.skipUnless(sys.platform == 'win32', 'The command-line runner saves a DPAPI session.')
     def test_daily_child_report_round_trip_against_local_server(self):

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+
+- Keep the next scheduled check in place after a manual sync. Changing the interval still updates the Windows task.
+- Combine interval and logon triggers within the same Beijing clock hour. Failures and interruptions can retry on the next trigger. Manual sync remains available at any time.
+- Review an existing study queue on interval runs as well as daily catch-ups. If the queue is busy, preserve the download result and retry the scan separately.
+- Wait for the new page if an SSO redirect interrupts the login check, without clicking the sign-in link twice.
+- Ignore old receipts for paused, blocked or skipped batches during reconciliation.
+
 ## 1.1.0
 
 - Add same-origin INTL SSO entry detection and an optional one-attempt session-reuse step; passwords, MFA and CAPTCHA remain manual.

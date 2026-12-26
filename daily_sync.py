@@ -1,4 +1,4 @@
-"""Run the daily sync and review existing study jobs on each invocation."""
+"""Handle a daily catch-up or an interval trigger and review the local study queue."""
 from datetime import datetime, timedelta
 import argparse
 import json
@@ -63,44 +63,62 @@ def review_queue(root, on, *, scan=False):
                 **stats)
 
 
-def run(root, dry_run=False):
-    state_path = root / '.state/study-handoff/daily-sync.json'
+def run(root, dry_run=False, *, interval=False):
+    state_path = root / ('.state/scheduled-sync.json' if interval else '.state/study-handoff/daily-sync.json')
     state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
     now = datetime.now(CHINA)
-    if not state.get('installed_date'):
-        state['installed_date'] = now.date().isoformat()
-    due = is_due(now, state)
+    if interval:
+        # Windows determines the cadence. Coalesce a timer and a logon in the
+        # same clock hour, without delaying the next scheduled slot after logon.
+        hour = now.replace(minute=0, second=0, microsecond=0).isoformat()
+        checkpoint = dict(handled_hour=hour)
+        due = state.get('handled_hour') != hour
+        reason = '本小时的间隔任务已处理'
+    else:
+        if not state.get('installed_date'):
+            state['installed_date'] = now.date().isoformat()
+        checkpoint = dict(handled_date=now.date().isoformat(), handled_schedule_time='20:00')
+        due = is_due(now, state)
+        reason = '今天已处理或尚未到 20:00 且没有错过的运行'
     if dry_run:
         return dict(due=due, local_date=now.date().isoformat(), action='read-only check')
     if not due:
         # Early downloads may have entered the timetable window since the last scan.
-        return dict(due=False, reason='今天已处理或尚未到 20:00 且没有错过的运行',
-                    **review_queue(root, now.date()))
+        retry_scan = state.get('queue_scan_pending', False)
+        review = review_queue(root, now.date(), scan=retry_scan)
+        if retry_scan:
+            state.update(review)
+            state.pop('queue_scan_pending')
+            bb.write_json(state_path, state)
+        return dict(due=False, reason=reason, **review)
     logs = root / '.state/logs'
     logs.mkdir(parents=True, exist_ok=True)
-    log = logs / ('daily-sync-' + now.strftime('%Y%m%d-%H%M%S') + '.log')
+    log = logs / (('sync-' if interval else 'daily-sync-') + now.strftime('%Y%m%d-%H%M%S') + '.log')
     # Keep the scheduling checkpoint, not yesterday's counters or report identity.
-    state = {k: state[k] for k in ('installed_date', 'handled_date', 'handled_schedule_time') if k in state}
+    state = {k: state[k] for k in ('installed_date', 'queue_scan_pending', *checkpoint) if k in state}
     state.update(started_at=bb.now(), status='running', log_path=str(log))
     bb.write_json(state_path, state)
     report = sync_once(root, log)
-    if (report['status'] == 'failed' and not report.get('counts', {}).get('pages')
+    if (not interval and report['status'] == 'failed' and not report.get('counts', {}).get('pages')
             and any('ERR_CONNECTION_CLOSED' in i.get('message', '') for i in report.get('issues', []))
             and not bb.Config.load(root / 'config.json').sync_headed):
         state['retry_of'] = report['run_id']
         report = sync_once(root, log, headed=True)
     status = report['status']
-    state.update(status=status, finished_at=bb.now(), run_id=report.get('run_id'),
+    state.update(status=status, finished_at=bb.now(), run_id=report.get('run_id'), counts=report.get('counts', {}),
                  pages=report.get('counts', {}).get('pages', 0),
                  complete=status == 'synced' and report.get('complete') is True)
     if report.get('message'):
         state['message'] = report['message']
     if status in ('synced', 'partial', 'paused', 'auth_required'):
-        state['handled_date'] = now.date().isoformat()
-        state['handled_schedule_time'] = '20:00'
-    # Save the actual download outcome even if a separate queue review fails.
+        state.update(checkpoint)
+    # Another local job can take the lock between download and queue review.
+    # In that case retry only the scan, not the already successful download.
+    if status in ('synced', 'partial') and (root / '.state/study-handoff/state.json').is_file():
+        state['queue_scan_pending'] = True
     bb.write_json(state_path, state)
-    state.update(review_queue(root, now.date(), scan=status in ('synced', 'partial')))
+    state.update(review_queue(root, datetime.now(CHINA).date(), scan=state.get('queue_scan_pending', False)))
+    state.pop('queue_scan_pending', None)
     bb.write_json(state_path, state)
     return state
 
@@ -108,13 +126,15 @@ def run(root, dry_run=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--interval', action='store_true',
+                        help='Handle a Windows interval/logon trigger instead of the 20:00 catch-up.')
     args = parser.parse_args(argv)
     try:
         if args.dry_run:
-            result = run(bb.ROOT, True)
+            result = run(bb.ROOT, True, interval=args.interval)
         else:
             with bb.single_instance(bb.ROOT / '.state/daily-controller'):
-                result = run(bb.ROOT)
+                result = run(bb.ROOT, interval=args.interval)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return bb.exit_code(result['status']) if 'status' in result else 0
     except (RuntimeError, OSError, ValueError) as exc:

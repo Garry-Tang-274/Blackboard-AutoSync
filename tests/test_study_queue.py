@@ -31,6 +31,18 @@ class QueueTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.queue.scan()['added'], 1)
         self.assertEqual(self.queue.scan()['added'], 0)
+
+    def test_old_receipts_cannot_change_paused_blocked_or_skipped_batches(self):
+        self.queue.init()
+        state = self.queue.read()
+        for status in ('paused_by_user', 'paused', 'blocked', 'skipped'):
+            receipt = self.queue.directory / (status + '.json')
+            bb.write_json(receipt, dict(batch_id='stale', status='completed'))
+            state['batches'][status] = dict(status=status, receipt_path=str(receipt))
+        bb.write_json(self.queue.path, state)
+        self.assertEqual(self.queue.reconcile()['verified_completed'], [])
+        self.assertEqual(self.queue.read(), state)
+
     def test_temporarily_deselected_course_can_resume_without_new_download(self):
         self.queue.init()
         self.save()
